@@ -122,6 +122,7 @@ def get_estjt_live_price():
         raw_val = irg18.get("value") if isinstance(irg18, dict) else irg18
         val = _parse_number(raw_val)
         toman = _normalize_toman(val, allow_rial_div=True)
+        print("ESTJT_RAW:", repr(raw_val), "NORMALIZED:", toman)
         if toman:
             return toman, None
         return None, f"estjt مقدار IRG18 نامعتبر داد: {raw_val!r}"
