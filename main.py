@@ -8,7 +8,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 STATE_FILE = "state.json"
 
-# --- منبع اصلی جدید: estjt.ir (admin-ajax.php -> tablotala_timer -> IRG18) ---
+# --- منبع اصلی: estjt.ir (admin-ajax.php -> tablotala_timer -> IRG18) ---
 ESTJT_AJAX_URL = "https://www.estjt.ir/wp-admin/admin-ajax.php"
 ESTJT_HEADERS = {
     "User-Agent": (
@@ -405,16 +405,6 @@ def main():
     if not chart:
         print(f"Chart warning: {chart_err} -> using fallback history")
         chart = build_fallback_chart(price, price_history)
-
-    # --- تست موقت وضعیت منبع و اتصال (بعد از اطمینان حذف شود) ---
-    source_status = {
-        "active_source": price_src,
-        "price_toman": price,
-        "chart_source": chart["source"] if chart else None,
-        "has_position": bool(pos),
-        "err": err,
-    }
-    print("DEBUG_SOURCE_STATUS:", json.dumps(source_status, ensure_ascii=False))
 
     if pos:
         entry = pos["entry"]
