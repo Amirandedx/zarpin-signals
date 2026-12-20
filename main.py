@@ -2,44 +2,49 @@ import json
 import math
 import os
 import re
-import time
 import requests
 
 TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 STATE_FILE = "state.json"
 
-# --- منبع اصلی جدید: TGJU (طلای ۱۸ عیار - geram18) ---
+# --- منبع اصلی جدید: estjt.ir (admin-ajax.php -> tablotala_timer -> IRG18) ---
+ESTJT_AJAX_URL = "https://www.estjt.ir/wp-admin/admin-ajax.php"
+ESTJT_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    ),
+    "Referer": "https://www.estjt.ir/tv/",
+    "X-Requested-With": "XMLHttpRequest",
+}
+
+# --- منابع پشتیبان: TGJU و Boorsi ---
 TGJU_PROFILE_URL = "https://www.tgju.org/profile/geram18"
 TGJU_HISTORY_URL = "https://api.tgju.org/v1/market/indicator/summary-table-data/geram18"
-
-# --- منبع پشتیبان قیمت لحظه‌ای: Boorsi ---
 BOORSI_URL = "https://api.boorsi.net/api/charting/dossier/%D8%B7%D9%84%D8%A7%20%DB%B1%DB%B8%20%D8%B9%DB%8C%D8%A7%D8%B1"
 
 # --- تنظیمات تحلیل تکنیکال (کف، سقف و RSI) ---
 PIVOT_LEFT = 3
 PIVOT_RIGHT = 3
 LOOKBACK_CANDLES = 60
-ZONE_TOLERANCE_PCT = 0.0025      # تلرانس نزدیکی به کف (0.25%)
-MIN_BREAKOUT_GAIN_PCT = 0.0025   # حداقل عبور از سقف برای شکست معتبر (0.25%)
+ZONE_TOLERANCE_PCT = 0.0025
+MIN_BREAKOUT_GAIN_PCT = 0.0025
 RSI_OVERBOUGHT = 72.0
 RSI_OVERSOLD_REBOUND = 55.0
 
 # --- تنظیمات کارمزد و حد سود/ضرر ---
-BUY_FEE_PCT = 0.005          # 0.5% کارمزد خرید
-SELL_FEE_PCT = 0.005         # 0.5% کارمزد فروش (1% مجموع رفت و برگشت)
-TARGET_NET_AFTER_BE = 0.01   # +1% سود خالص قطعی بعد از نقطه سر‌به‌سر
-FALLBACK_SL_PCT = 0.015      # 1.5% حد ضرر پیش‌فرض
+BUY_FEE_PCT = 0.005
+SELL_FEE_PCT = 0.005
+TARGET_NET_AFTER_BE = 0.01
+FALLBACK_SL_PCT = 0.015
 
 BROWSER_HEADERS = {
     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
     "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
     "Referer": "https://www.tgju.org/profile/geram18",
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/124.0.0.0 Safari/537.36"
-    ),
+    "User-Agent": ESTJT_HEADERS["User-Agent"],
 }
 
 
@@ -74,7 +79,6 @@ def _parse_number(val):
         return None
     if isinstance(val, (int, float)):
         return float(val)
-    # حذف تگ‌های HTML احتمالی و کاما
     s = re.sub(r"<[^>]+>", "", str(val))
     persian_digits = str.maketrans("۰۱۲۳۴۵۶۷۸۹٬", "0123456789,")
     s = s.translate(persian_digits).strip().replace(",", "").replace(" ", "")
@@ -86,14 +90,44 @@ def _parse_number(val):
         return None
 
 
-def _normalize_toman(raw_price):
+def _normalize_toman(raw_price, allow_rial_div=True):
     if raw_price is None or not math.isfinite(raw_price) or raw_price <= 0:
         return None
-    # تبدیل ریال به تومان در صورت نیاز
-    price_toman = raw_price / 10.0 if raw_price > 50_000_000 else raw_price
-    if 20_000_000 <= price_toman <= 35_000_000:
+    price_toman = float(raw_price)
+    if allow_rial_div and price_toman > 100_000_000:
+        price_toman /= 10.0
+    if 1_000_000 <= price_toman <= 200_000_000:
         return price_toman
     return None
+
+
+def get_estjt_live_price():
+    try:
+        r = requests.post(
+            ESTJT_AJAX_URL,
+            data={"action": "tablotala_timer"},
+            headers=ESTJT_HEADERS,
+            timeout=15,
+        )
+        print(f"estjt HTTP status: {r.status_code}")
+        if r.status_code != 200:
+            return None, f"estjt HTTP {r.status_code}"
+
+        payload = r.json()
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not payload.get("success") or not isinstance(data, dict):
+            return None, "estjt پاسخ نامعتبر داد."
+
+        irg18 = data.get("IRG18")
+        raw_val = irg18.get("value") if isinstance(irg18, dict) else irg18
+        val = _parse_number(raw_val)
+        # در تست قبلی IRG18 حدود 24,839,600 بود؛ فقط اگر خیلی بزرگتر از 100M باشد تقسیم بر 10 می‌شود
+        toman = _normalize_toman(val, allow_rial_div=True)
+        if toman:
+            return toman, None
+        return None, f"estjt مقدار IRG18 نامعتبر داد: {raw_val!r}"
+    except Exception as e:
+        return None, f"estjt {type(e).__name__}: {e}"
 
 
 def get_tgju_live_price():
@@ -104,7 +138,6 @@ def get_tgju_live_price():
             return None, f"TGJU HTTP {r.status_code}"
 
         html = r.text
-        # جستجو در الگوهای نرخ زنده صفحه پروفایل geram18
         patterns = [
             r'data-col="info\.last_trade\.PDrCotVal"[^>]*>([^<]+)<',
             r'"p"\s*:\s*"([0-9,]+)"',
@@ -129,7 +162,7 @@ def get_boorsi_live_price():
         "Accept-Language": "fa-IR,fa;q=0.9,en-US;q=0.8,en;q=0.7",
         "Referer": "https://boorsi.net/",
         "Origin": "https://boorsi.net",
-        "User-Agent": BROWSER_HEADERS["User-Agent"],
+        "User-Agent": ESTJT_HEADERS["User-Agent"],
     }
     try:
         r = requests.get(BOORSI_URL, headers=headers, timeout=15)
@@ -150,24 +183,32 @@ def get_boorsi_live_price():
 
 
 def get_live_price():
-    # اول تست TGJU، در صورت عدم موفقیت سوئیچ به Boorsi
-    price, tgju_err = get_tgju_live_price()
-    if price is not None:
-        return price, "TGJU", None
+    errors = []
 
-    print(f"TGJU live warning: {tgju_err} -> trying Boorsi")
+    price, err = get_estjt_live_price()
+    if price is not None:
+        return price, "estjt", None
+    errors.append(err)
+    print(f"estjt warning: {err} -> trying TGJU")
+
+    t_price, t_err = get_tgju_live_price()
+    if t_price is not None:
+        return t_price, "TGJU", None
+    errors.append(t_err)
+    print(f"TGJU live warning: {t_err} -> trying Boorsi")
+
     b_price, b_err = get_boorsi_live_price()
     if b_price is not None:
         return b_price, "Boorsi", None
+    errors.append(b_err)
 
-    return None, None, f"{tgju_err} | {b_err}"
+    return None, None, " | ".join(errors)
 
 
 def calc_rsi(closes, period=14):
     if len(closes) <= period:
         return None
-    gains = []
-    losses = []
+    gains, losses = [], []
     for i in range(1, len(closes)):
         diff = closes[i] - closes[i - 1]
         gains.append(max(diff, 0.0))
@@ -188,41 +229,24 @@ def detect_floor_and_ceiling(highs, lows, closes):
     start_idx = max(PIVOT_LEFT, n - LOOKBACK_CANDLES)
     end_idx = n - PIVOT_RIGHT
 
-    swing_highs = []
-    swing_lows = []
-
+    swing_highs, swing_lows = [], []
     for i in range(start_idx, end_idx):
-        h_val = highs[i]
-        l_val = lows[i]
-        is_high = all(h_val >= highs[j] for j in range(i - PIVOT_LEFT, i + PIVOT_RIGHT + 1) if j != i)
-        is_low = all(l_val <= lows[j] for j in range(i - PIVOT_LEFT, i + PIVOT_RIGHT + 1) if j != i)
-        if is_high:
+        h_val, l_val = highs[i], lows[i]
+        if all(h_val >= highs[j] for j in range(i - PIVOT_LEFT, i + PIVOT_RIGHT + 1) if j != i):
             swing_highs.append(h_val)
-        if is_low:
+        if all(l_val <= lows[j] for j in range(i - PIVOT_LEFT, i + PIVOT_RIGHT + 1) if j != i):
             swing_lows.append(l_val)
 
     last_price = closes[-1]
-
     ceilings_above = [h for h in swing_highs if h > last_price * 0.998]
-    if ceilings_above:
-        ceiling = min(ceilings_above)
-    elif swing_highs:
-        ceiling = max(swing_highs[-3:])
-    else:
-        ceiling = max(highs[-min(len(highs), 20):])
+    ceiling = min(ceilings_above) if ceilings_above else (max(swing_highs[-3:]) if swing_highs else max(highs[-20:]))
 
     floors_below = [l for l in swing_lows if l < last_price * 1.002]
-    if floors_below:
-        floor = max(floors_below)
-    elif swing_lows:
-        floor = min(swing_lows[-3:])
-    else:
-        floor = min(lows[-min(len(lows), 20):])
+    floor = max(floors_below) if floors_below else (min(swing_lows[-3:]) if swing_lows else min(lows[-20:]))
 
     if floor >= ceiling:
-        floor = min(lows[-min(len(lows), 15):])
-        ceiling = max(highs[-min(len(highs), 15):])
-
+        floor = min(lows[-15:])
+        ceiling = max(highs[-15:])
     return floor, ceiling
 
 
@@ -247,14 +271,11 @@ def fetch_tgju_history():
         if not rows:
             return None, "TGJU History آرایه data خالی برگرداند."
 
-        # ترتیب نزولی است؛ معکوس می‌کنیم تا از قدیم به جدید شود
         rows = list(reversed(rows))
         highs, lows, closes = [], [], []
         for row in rows:
             if not isinstance(row, (list, tuple)) or len(row) < 4:
                 continue
-            # ساختار جدول TGJU: [بازگشایی, کمترین, بیشترین, پایانی, ...]
-            p_open = _normalize_toman(_parse_number(row[0]))
             p_low = _normalize_toman(_parse_number(row[1]))
             p_high = _normalize_toman(_parse_number(row[2]))
             p_close = _normalize_toman(_parse_number(row[3]))
@@ -269,8 +290,6 @@ def fetch_tgju_history():
 
         floor, ceiling = detect_floor_and_ceiling(highs, lows, closes)
         rsi_val = calc_rsi(closes, period=14)
-        print(f"TGJU History OK ({len(closes)} candles) | Floor: {fmt(floor)} | Ceiling: {fmt(ceiling)}")
-
         return {
             "floor": floor,
             "ceiling": ceiling,
@@ -287,22 +306,17 @@ def build_fallback_chart(price, price_history):
     history = [float(x) for x in price_history if isinstance(x, (int, float)) and math.isfinite(x) and x > 0]
     history.append(float(price))
     history = history[-60:]
-
     if len(history) < 6:
         return None
-
-    floor = min(history)
-    ceiling = max(history)
+    floor, ceiling = min(history), max(history)
     if floor == ceiling:
         ceiling = floor * 1.005
-
-    rsi_val = calc_rsi(history, period=min(14, len(history) - 1))
     return {
         "floor": floor,
         "ceiling": ceiling,
         "prev_close": history[-2],
         "last_close": history[-1],
-        "rsi": rsi_val,
+        "rsi": calc_rsi(history, period=min(14, len(history) - 1)),
         "source": "history_fallback",
     }
 
@@ -333,10 +347,7 @@ def load_state():
             return default_state
         pos = data.get("position")
         if isinstance(pos, dict) and pos.get("entry"):
-            pos = {
-                "entry": float(pos["entry"]),
-                "tp1_alerted": bool(pos.get("tp1_alerted", False)),
-            }
+            pos = {"entry": float(pos["entry"]), "tp1_alerted": bool(pos.get("tp1_alerted", False))}
         else:
             pos = None
         last_p = data.get("last_price")
@@ -357,27 +368,22 @@ def save_state(state):
 def evaluate_buy(price, prev_price, chart):
     if not chart:
         return None
-
     rsi = chart.get("rsi")
     if rsi is not None and rsi >= RSI_OVERBOUGHT:
         return None
 
     ref_prev = prev_price if prev_price is not None else chart.get("prev_close", price)
-    floor = chart["floor"]
-    ceiling = chart["ceiling"]
+    floor, ceiling = chart["floor"], chart["ceiling"]
 
     floor_low = floor * (1.0 - ZONE_TOLERANCE_PCT)
     floor_high = floor * (1.0 + ZONE_TOLERANCE_PCT)
     near_floor = (floor_low <= price <= floor_high) or (floor_low <= ref_prev <= floor_high)
-    rebounding_from_floor = near_floor and (price > ref_prev) and (rsi is None or rsi < RSI_OVERSOLD_REBOUND)
-
-    if rebounding_from_floor:
+    if near_floor and (price > ref_prev) and (rsi is None or rsi < RSI_OVERSOLD_REBOUND):
         return f"برگشت از کف معتبر (~{fmt(floor)})"
 
     brk_level = ceiling * (1.0 + MIN_BREAKOUT_GAIN_PCT)
     if ref_prev < brk_level <= price:
         return f"شکست سقف معتبر (~{fmt(ceiling)})"
-
     return None
 
 
@@ -414,7 +420,6 @@ def main():
                 f"⚡ سریع اقدام به فروش کنید."
             )
             state["position"] = None
-
         elif price >= tp2:
             send_telegram(
                 f"🟢🟢 <b>سیگنال فروش (هدف دوم / TP2)</b>\n"
@@ -424,7 +429,6 @@ def main():
                 f"⚡ سریع اقدام به فروش کنید."
             )
             state["position"] = None
-
         elif price >= tp1 and not pos.get("tp1_alerted"):
             pos["tp1_alerted"] = True
             state["position"] = pos
