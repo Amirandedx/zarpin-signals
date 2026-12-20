@@ -121,7 +121,6 @@ def get_estjt_live_price():
         irg18 = data.get("IRG18")
         raw_val = irg18.get("value") if isinstance(irg18, dict) else irg18
         val = _parse_number(raw_val)
-        # در تست قبلی IRG18 حدود 24,839,600 بود؛ فقط اگر خیلی بزرگتر از 100M باشد تقسیم بر 10 می‌شود
         toman = _normalize_toman(val, allow_rial_div=True)
         if toman:
             return toman, None
@@ -290,6 +289,7 @@ def fetch_tgju_history():
 
         floor, ceiling = detect_floor_and_ceiling(highs, lows, closes)
         rsi_val = calc_rsi(closes, period=14)
+        print(f"TGJU History OK ({len(closes)} candles) | Floor: {fmt(floor)} | Ceiling: {fmt(ceiling)}")
         return {
             "floor": floor,
             "ceiling": ceiling,
@@ -405,6 +405,16 @@ def main():
     if not chart:
         print(f"Chart warning: {chart_err} -> using fallback history")
         chart = build_fallback_chart(price, price_history)
+
+    # --- تست موقت وضعیت منبع و اتصال (بعد از اطمینان حذف شود) ---
+    source_status = {
+        "active_source": price_src,
+        "price_toman": price,
+        "chart_source": chart["source"] if chart else None,
+        "has_position": bool(pos),
+        "err": err,
+    }
+    print("DEBUG_SOURCE_STATUS:", json.dumps(source_status, ensure_ascii=False))
 
     if pos:
         entry = pos["entry"]
