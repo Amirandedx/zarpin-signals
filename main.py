@@ -8,7 +8,7 @@ TELEGRAM_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 STATE_FILE = "state.json"
 
-# --- منبع اصلی: estjt.ir (admin-ajax.php -> tablotala_timer -> IRG18) ---
+# --- منبع اصلی: estjt.ir ---
 ESTJT_AJAX_URL = "https://www.estjt.ir/wp-admin/admin-ajax.php"
 ESTJT_HEADERS = {
     "User-Agent": (
@@ -25,7 +25,7 @@ TGJU_PROFILE_URL = "https://www.tgju.org/profile/geram18"
 TGJU_HISTORY_URL = "https://api.tgju.org/v1/market/indicator/summary-table-data/geram18"
 BOORSI_URL = "https://api.boorsi.net/api/charting/dossier/%D8%B7%D9%84%D8%A7%20%DB%B1%DB%B8%20%D8%B9%DB%8C%D8%A7%D8%B1"
 
-# --- تنظیمات تحلیل تکنیکال (کف، سقف و RSI) ---
+# --- تنظیمات تحلیل تکنیکال ---
 PIVOT_LEFT = 3
 PIVOT_RIGHT = 3
 LOOKBACK_CANDLES = 60
@@ -52,7 +52,7 @@ def fmt(x):
     return "{:,.0f}".format(x)
 
 
-def send_telegram(message):
+def send_telegram(message, reply_markup=None):
     if not TELEGRAM_TOKEN or not CHAT_ID:
         print("Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID")
         return False
@@ -63,6 +63,8 @@ def send_telegram(message):
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
     }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
     try:
         r = requests.post(url, json=payload, timeout=15)
         if r.status_code != 200:
@@ -72,6 +74,20 @@ def send_telegram(message):
     except Exception as e:
         print(f"Telegram send error: {e}")
         return False
+
+
+def answer_callback_query(callback_id, text):
+    if not TELEGRAM_TOKEN or not callback_id:
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/answerCallbackQuery"
+    try:
+        requests.post(
+            url,
+            json={"callback_query_id": callback_id, "text": text, "show_alert": True},
+            timeout=10,
+        )
+    except Exception:
+        pass
 
 
 def _parse_number(val):
@@ -101,6 +117,170 @@ def _normalize_toman(raw_price, allow_rial_div=True):
     return None
 
 
+def calc_exit_levels(entry_price):
+    effective_buy_cost = entry_price * (1.0 + BUY_FEE_PCT)
+    breakeven_price = effective_buy_cost / (1.0 - SELL_FEE_PCT)
+    tp1_price = breakeven_price * (1.0 + TARGET_NET_AFTER_BE)
+    tp2_price = tp1_price * 1.005
+    sl_price = entry_price * (1.0 - FALLBACK_SL_PCT)
+    return breakeven_price, tp1_price, tp2_price, sl_price
+
+
+def net_profit_toman(entry_price, current_price):
+    total_buy_cost = entry_price * (1.0 + BUY_FEE_PCT)
+    net_sell_proceeds = current_price * (1.0 - SELL_FEE_PCT)
+    return net_sell_proceeds - total_buy_cost
+
+
+def force_reply_markup(placeholder="قیمت به تومان را بنویس..."):
+    return {
+        "force_reply": True,
+        "selective": True,
+        "input_field_placeholder": placeholder,
+    }
+
+
+def sync_telegram_feedback(state):
+    """کلیک دکمه‌ها و عددهای بعدی کاربر را با pending_action ثبت می‌کند"""
+    if not TELEGRAM_TOKEN or not CHAT_ID:
+        return state
+
+    offset = state.get("tg_offset", 0)
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/getUpdates"
+    params = {"timeout": 0, "allowed_updates": json.dumps(["callback_query", "message"])}
+    if offset:
+        params["offset"] = offset
+
+    try:
+        r = requests.get(url, params=params, timeout=15)
+        if r.status_code != 200:
+            return state
+        data = r.json()
+        updates = data.get("result", []) if isinstance(data, dict) else []
+    except Exception as e:
+        print(f"getUpdates warning: {e}")
+        return state
+
+    new_offset = offset
+    for upd in updates:
+        upd_id = upd.get("update_id", 0)
+        if upd_id >= new_offset:
+            new_offset = upd_id + 1
+
+        # 1) کلیک روی دکمه‌ها
+        cb = upd.get("callback_query")
+        if cb:
+            from_chat = str(cb.get("message", {}).get("chat", {}).get("id", ""))
+            if from_chat != str(CHAT_ID):
+                continue
+            cb_data = cb.get("data", "")
+            cb_id = cb.get("id")
+
+            if cb_data.startswith("buy_yes:"):
+                try:
+                    entry_val = float(cb_data.split(":")[1])
+                    state["position"] = {"entry": entry_val, "tp1_alerted": False}
+                    state["pending_action"] = None
+                    answer_callback_query(cb_id, f"✅ خرید با {fmt(entry_val)} ثبت شد")
+                    send_telegram(f"✅ خرید با قیمت <b>{fmt(entry_val)}</b> تومان ثبت شد.")
+                except ValueError:
+                    pass
+            elif cb_data == "buy_ask":
+                state["pending_action"] = "buy"
+                answer_callback_query(cb_id, "✏️ عدد خرید را بفرست")
+                send_telegram(
+                    "✏️ در ران بعدی، هر عددی (به تومان) بفرستی به عنوان <b>قیمت خرید</b> ثبت می‌شود:",
+                    reply_markup=force_reply_markup("مثلاً 24650000"),
+                )
+            elif cb_data == "buy_no":
+                state["position"] = None
+                state["pending_action"] = None
+                answer_callback_query(cb_id, "❌ خریدی انجام نشد")
+                send_telegram("👌 تایید شد. خریدی انجام نشد و منتظر سیگنال بعدی می‌مانیم.")
+            elif cb_data == "sell_ask":
+                state["pending_action"] = "sell"
+                answer_callback_query(cb_id, "💸 عدد فروش را بفرست")
+                send_telegram(
+                    "💸 در ران بعدی، هر عددی (به تومان) بفرستی به عنوان <b>قیمت فروش</b> ثبت می‌شود:",
+                    reply_markup=force_reply_markup("مثلاً 25250000"),
+                )
+            continue
+
+        # 2) پیام متنی کاربر
+        msg = upd.get("message")
+        if not msg:
+            continue
+        from_chat = str(msg.get("chat", {}).get("id", ""))
+        if from_chat != str(CHAT_ID):
+            continue
+
+        text = (msg.get("text") or "").strip()
+        if not text:
+            continue
+
+        if text in ("/cancel", "لغو", "صفر"):
+            state["pending_action"] = None
+            state["position"] = None
+            send_telegram("👌 حالت انتظار و پوزیشن فعلی صفر شد.")
+            continue
+
+        nums = re.findall(r"[0-9۰-۹,٬]{7,15}", text)
+        parsed_price = _normalize_toman(_parse_number(nums[0]), allow_rial_div=False) if nums else None
+        pending = state.get("pending_action")
+
+        if parsed_price is not None and pending == "buy":
+            state["position"] = {"entry": parsed_price, "tp1_alerted": False}
+            state["pending_action"] = None
+            be, tp1, tp2, sl = calc_exit_levels(parsed_price)
+            send_telegram(
+                f"✅ <b>خرید ثبت شد</b>\n"
+                f"📥 قیمت ورود: <b>{fmt(parsed_price)}</b> تومان\n"
+                f"⚖️ سر‌به‌سر: {fmt(be)} | 🎯 TP1: {fmt(tp1)} | 🛑 SL: {fmt(sl)}"
+            )
+            continue
+
+        if parsed_price is not None and pending == "sell":
+            state["pending_action"] = None
+            pos = state.get("position")
+            if pos and pos.get("entry"):
+                entry = float(pos["entry"])
+                net_tmn = net_profit_toman(entry, parsed_price)
+                state["position"] = None
+                send_telegram(
+                    f"🧾 <b>فروش ثبت شد</b>\n"
+                    f"📥 خرید: {fmt(entry)} تومان | 📤 فروش: <b>{fmt(parsed_price)}</b> تومان\n"
+                    f"💰 سود/زیان خالص ۱ گرم: <b>{net_tmn:+,.0f}</b> تومان"
+                )
+            else:
+                send_telegram("⚠️ پوزیشن فعالی برای ثبت فروش نبود.")
+            continue
+
+        # پشتیبانی از دستور متنی صریح حتی بدون دکمه
+        if parsed_price is not None and any(k in text for k in ("خرید", "بخر", "buy")):
+            state["position"] = {"entry": parsed_price, "tp1_alerted": False}
+            state["pending_action"] = None
+            send_telegram(f"✅ خرید با قیمت <b>{fmt(parsed_price)}</b> تومان ثبت شد.")
+            continue
+
+        if parsed_price is not None and any(k in text for k in ("فروش", "بفروش", "sell")):
+            pos = state.get("position")
+            if pos and pos.get("entry"):
+                entry = float(pos["entry"])
+                net_tmn = net_profit_toman(entry, parsed_price)
+                state["position"] = None
+                state["pending_action"] = None
+                send_telegram(
+                    f"🧾 <b>فروش ثبت شد</b>\n"
+                    f"📥 خرید: {fmt(entry)} تومان | 📤 فروش: <b>{fmt(parsed_price)}</b> تومان\n"
+                    f"💰 سود/زیان خالص ۱ گرم: <b>{net_tmn:+,.0f}</b> تومان"
+                )
+            else:
+                send_telegram("⚠️ پوزیشن فعالی برای ثبت فروش نبود.")
+
+    state["tg_offset"] = new_offset
+    return state
+
+
 def get_estjt_live_price():
     try:
         r = requests.post(
@@ -112,12 +292,10 @@ def get_estjt_live_price():
         print(f"estjt HTTP status: {r.status_code}")
         if r.status_code != 200:
             return None, f"estjt HTTP {r.status_code}"
-
         payload = r.json()
         data = payload.get("data") if isinstance(payload, dict) else None
         if not payload.get("success") or not isinstance(data, dict):
             return None, "estjt پاسخ نامعتبر داد."
-
         irg18 = data.get("IRG18")
         raw_val = irg18.get("value") if isinstance(irg18, dict) else irg18
         val = _parse_number(raw_val)
@@ -132,10 +310,8 @@ def get_estjt_live_price():
 def get_tgju_live_price():
     try:
         r = requests.get(TGJU_PROFILE_URL, headers=BROWSER_HEADERS, timeout=15)
-        print(f"TGJU Profile HTTP status: {r.status_code}")
         if r.status_code != 200:
             return None, f"TGJU HTTP {r.status_code}"
-
         html = r.text
         patterns = [
             r'data-col="info\.last_trade\.PDrCotVal"[^>]*>([^<]+)<',
@@ -149,7 +325,6 @@ def get_tgju_live_price():
                 toman = _normalize_toman(val)
                 if toman:
                     return toman, None
-
         return None, "TGJU 200 داد اما عدد قیمت در HTML پیدا نشد."
     except Exception as e:
         return None, f"TGJU {type(e).__name__}: {e}"
@@ -167,7 +342,6 @@ def get_boorsi_live_price():
         r = requests.get(BOORSI_URL, headers=headers, timeout=15)
         if r.status_code != 200:
             return None, f"Boorsi HTTP {r.status_code}"
-
         data = r.json()
         quote = data.get("quote") if isinstance(data.get("quote"), dict) else data
         for key in ("price", "lastPrice", "close", "previousClose"):
@@ -183,24 +357,11 @@ def get_boorsi_live_price():
 
 def get_live_price():
     errors = []
-
-    price, err = get_estjt_live_price()
-    if price is not None:
-        return price, "estjt", None
-    errors.append(err)
-    print(f"estjt warning: {err} -> trying TGJU")
-
-    t_price, t_err = get_tgju_live_price()
-    if t_price is not None:
-        return t_price, "TGJU", None
-    errors.append(t_err)
-    print(f"TGJU live warning: {t_err} -> trying Boorsi")
-
-    b_price, b_err = get_boorsi_live_price()
-    if b_price is not None:
-        return b_price, "Boorsi", None
-    errors.append(b_err)
-
+    for fn, name in ((get_estjt_live_price, "estjt"), (get_tgju_live_price, "TGJU"), (get_boorsi_live_price, "Boorsi")):
+        p, e = fn()
+        if p is not None:
+            return p, name, None
+        errors.append(e)
     return None, None, " | ".join(errors)
 
 
@@ -227,7 +388,6 @@ def detect_floor_and_ceiling(highs, lows, closes):
     n = len(closes)
     start_idx = max(PIVOT_LEFT, n - LOOKBACK_CANDLES)
     end_idx = n - PIVOT_RIGHT
-
     swing_highs, swing_lows = [], []
     for i in range(start_idx, end_idx):
         h_val, l_val = highs[i], lows[i]
@@ -235,17 +395,13 @@ def detect_floor_and_ceiling(highs, lows, closes):
             swing_highs.append(h_val)
         if all(l_val <= lows[j] for j in range(i - PIVOT_LEFT, i + PIVOT_RIGHT + 1) if j != i):
             swing_lows.append(l_val)
-
     last_price = closes[-1]
     ceilings_above = [h for h in swing_highs if h > last_price * 0.998]
     ceiling = min(ceilings_above) if ceilings_above else (max(swing_highs[-3:]) if swing_highs else max(highs[-20:]))
-
     floors_below = [l for l in swing_lows if l < last_price * 1.002]
     floor = max(floors_below) if floors_below else (min(swing_lows[-3:]) if swing_lows else min(lows[-20:]))
-
     if floor >= ceiling:
-        floor = min(lows[-15:])
-        ceiling = max(highs[-15:])
+        floor, ceiling = min(lows[-15:]), max(highs[-15:])
     return floor, ceiling
 
 
@@ -261,15 +417,12 @@ def fetch_tgju_history():
     }
     try:
         r = requests.get(TGJU_HISTORY_URL, params=params, headers=headers, timeout=15)
-        print(f"TGJU History HTTP status: {r.status_code}")
         if r.status_code != 200:
             return None, f"TGJU History HTTP {r.status_code}"
-
         payload = r.json()
         rows = payload.get("data", []) if isinstance(payload, dict) else []
         if not rows:
-            return None, "TGJU History آرایه data خالی برگرداند."
-
+            return None, "TGJU History خالی است."
         rows = list(reversed(rows))
         highs, lows, closes = [], [], []
         for row in rows:
@@ -282,20 +435,15 @@ def fetch_tgju_history():
                 highs.append(p_high)
                 lows.append(p_low)
                 closes.append(p_close)
-
-        min_len = max(PIVOT_LEFT + PIVOT_RIGHT + 2, 16)
-        if len(closes) < min_len:
-            return None, f"TGJU کندل معتبر کافی نداشت ({len(closes)})"
-
+        if len(closes) < max(PIVOT_LEFT + PIVOT_RIGHT + 2, 16):
+            return None, "کندل کافی نیست."
         floor, ceiling = detect_floor_and_ceiling(highs, lows, closes)
-        rsi_val = calc_rsi(closes, period=14)
-        print(f"TGJU History OK ({len(closes)} candles) | Floor: {fmt(floor)} | Ceiling: {fmt(ceiling)}")
         return {
             "floor": floor,
             "ceiling": ceiling,
             "prev_close": closes[-2],
             "last_close": closes[-1],
-            "rsi": rsi_val,
+            "rsi": calc_rsi(closes, period=14),
             "source": "TGJU",
         }, None
     except Exception as e:
@@ -321,23 +469,8 @@ def build_fallback_chart(price, price_history):
     }
 
 
-def calc_exit_levels(entry_price):
-    effective_buy_cost = entry_price * (1.0 + BUY_FEE_PCT)
-    breakeven_price = effective_buy_cost / (1.0 - SELL_FEE_PCT)
-    tp1_price = breakeven_price * (1.0 + TARGET_NET_AFTER_BE)
-    tp2_price = tp1_price * 1.005
-    sl_price = entry_price * (1.0 - FALLBACK_SL_PCT)
-    return breakeven_price, tp1_price, tp2_price, sl_price
-
-
-def net_profit_toman(entry_price, current_price):
-    total_buy_cost = entry_price * (1.0 + BUY_FEE_PCT)
-    net_sell_proceeds = current_price * (1.0 - SELL_FEE_PCT)
-    return net_sell_proceeds - total_buy_cost
-
-
 def load_state():
-    default_state = {"position": None, "last_price": None, "price_history": []}
+    default_state = {"position": None, "last_price": None, "price_history": [], "tg_offset": 0, "pending_action": None}
     if not os.path.exists(STATE_FILE):
         return default_state
     try:
@@ -352,10 +485,10 @@ def load_state():
             pos = None
         last_p = data.get("last_price")
         last_p = float(last_p) if last_p is not None else None
-        hist = data.get("price_history")
-        if not isinstance(hist, list):
-            hist = []
-        return {"position": pos, "last_price": last_p, "price_history": hist}
+        hist = data.get("price_history") if isinstance(data.get("price_history"), list) else []
+        tg_offset = int(data.get("tg_offset", 0) or 0)
+        pending = data.get("pending_action") if data.get("pending_action") in ("buy", "sell") else None
+        return {"position": pos, "last_price": last_p, "price_history": hist, "tg_offset": tg_offset, "pending_action": pending}
     except Exception:
         return default_state
 
@@ -371,16 +504,11 @@ def evaluate_buy(price, prev_price, chart):
     rsi = chart.get("rsi")
     if rsi is not None and rsi >= RSI_OVERBOUGHT:
         return None
-
     ref_prev = prev_price if prev_price is not None else chart.get("prev_close", price)
     floor, ceiling = chart["floor"], chart["ceiling"]
-
-    floor_low = floor * (1.0 - ZONE_TOLERANCE_PCT)
-    floor_high = floor * (1.0 + ZONE_TOLERANCE_PCT)
-    near_floor = (floor_low <= price <= floor_high) or (floor_low <= ref_prev <= floor_high)
-    if near_floor and (price > ref_prev) and (rsi is None or rsi < RSI_OVERSOLD_REBOUND):
+    floor_low, floor_high = floor * (1.0 - ZONE_TOLERANCE_PCT), floor * (1.0 + ZONE_TOLERANCE_PCT)
+    if ((floor_low <= price <= floor_high) or (floor_low <= ref_prev <= floor_high)) and (price > ref_prev) and (rsi is None or rsi < RSI_OVERSOLD_REBOUND):
         return f"برگشت از کف معتبر (~{fmt(floor)})"
-
     brk_level = ceiling * (1.0 + MIN_BREAKOUT_GAIN_PCT)
     if ref_prev < brk_level <= price:
         return f"شکست سقف معتبر (~{fmt(ceiling)})"
@@ -388,57 +516,39 @@ def evaluate_buy(price, prev_price, chart):
 
 
 def main():
+    state = load_state()
+    state = sync_telegram_feedback(state)
+
     price, price_src, err = get_live_price()
     if price is None:
-        print(f"Price error: {err}")
         send_telegram(f"⚠️ خطا در دریافت قیمت لحظه‌ای:\n<code>{err}</code>")
+        save_state(state)
         return
 
-    print(f"Live price ({price_src}): {fmt(price)} Toman")
-
-    state = load_state()
     prev_price = state.get("last_price")
     pos = state.get("position")
     price_history = state.get("price_history", [])
 
-    chart, chart_err = fetch_tgju_history()
+    chart, _ = fetch_tgju_history()
     if not chart:
-        print(f"Chart warning: {chart_err} -> using fallback history")
         chart = build_fallback_chart(price, price_history)
+
+    sell_btn = {"inline_keyboard": [[{"text": "💸 ثبت فروش با قیمت من", "callback_data": "sell_ask"}]]}
 
     if pos:
         entry = pos["entry"]
         be, tp1, tp2, sl = calc_exit_levels(entry)
         net_tmn = net_profit_toman(entry, price)
-
         if price <= sl:
-            send_telegram(
-                f"🔴 <b>سیگنال فروش (حد ضرر / SL)</b>\n"
-                f"💰 قیمت فعلی: <b>{fmt(price)}</b> تومان ({price_src})\n"
-                f"📥 قیمت ورود: {fmt(entry)} تومان\n"
-                f"📉 سود/زیان خالص ۱ گرم: <b>{net_tmn:+,.0f}</b> تومان\n"
-                f"⚡ سریع اقدام به فروش کنید."
-            )
+            send_telegram(f"🔴 <b>حد ضرر (SL)</b>\n💰 {fmt(price)} | 📥 ورود: {fmt(entry)}\n📉 سود/زیان: <b>{net_tmn:+,.0f}</b> ت", reply_markup=sell_btn)
             state["position"] = None
         elif price >= tp2:
-            send_telegram(
-                f"🟢🟢 <b>سیگنال فروش (هدف دوم / TP2)</b>\n"
-                f"💰 قیمت فعلی: <b>{fmt(price)}</b> تومان ({price_src})\n"
-                f"📥 قیمت ورود: {fmt(entry)} تومان\n"
-                f"📈 سود خالص ۱ گرم: <b>{net_tmn:+,.0f}</b> تومان\n"
-                f"⚡ سریع اقدام به فروش کنید."
-            )
+            send_telegram(f"🟢🟢 <b>هدف دوم (TP2)</b>\n💰 {fmt(price)} | 📥 ورود: {fmt(entry)}\n📈 سود: <b>{net_tmn:+,.0f}</b> ت", reply_markup=sell_btn)
             state["position"] = None
         elif price >= tp1 and not pos.get("tp1_alerted"):
             pos["tp1_alerted"] = True
             state["position"] = pos
-            send_telegram(
-                f"🟢 <b>سیگنال فروش (TP1: +1% سود خالص بعد از سر‌به‌سر)</b>\n"
-                f"💰 قیمت فعلی: <b>{fmt(price)}</b> تومان ({price_src})\n"
-                f"📥 قیمت ورود: {fmt(entry)} تومان | ⚖️ سر‌به‌سر: {fmt(be)} تومان\n"
-                f"📈 سود خالص ۱ گرم الان: <b>{net_tmn:+,.0f}</b> تومان\n"
-                f"🎯 هدف بعدی (TP2): {fmt(tp2)} تومان"
-            )
+            send_telegram(f"🟢 <b>هدف اول (TP1)</b>\n💰 {fmt(price)} | 📥 ورود: {fmt(entry)} | ⚖️ BE: {fmt(be)}\n📈 سود: <b>{net_tmn:+,.0f}</b> ت", reply_markup=sell_btn)
     else:
         signal = evaluate_buy(price, prev_price, chart)
         if signal:
@@ -449,16 +559,22 @@ def main():
             floor_txt = fmt(chart["floor"]) if chart else "-"
             ceil_txt = fmt(chart["ceiling"]) if chart else "-"
             src_txt = chart["source"] if chart else "نامشخص"
-
+            buttons = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ خرید شد", "callback_data": f"buy_yes:{int(price)}"},
+                        {"text": "✏️ قیمت خرید من", "callback_data": "buy_ask"},
+                        {"text": "❌ خرید نشد", "callback_data": "buy_no"},
+                    ]
+                ]
+            }
             send_telegram(
-                f"🟢 <b>سیگنال خرید معتبر [{signal}]</b>\n"
-                f"💰 قیمت لحظه‌ای: <b>{fmt(price)}</b> تومان ({price_src}) | {rsi_txt}\n"
-                f"🧱 کف: <b>{floor_txt}</b> | سقف: <b>{ceil_txt}</b> ({src_txt})\n"
-                f"⚖️ نقطه سر‌به‌سر (۱٪ کارمزد رفت‌وآمد): <b>{fmt(be)}</b> تومان\n"
-                f"🎯 هدف فروش TP1 (+1% سود خالص): <b>{fmt(tp1)}</b> ({p1_net:+,.0f} ت)\n"
-                f"🛑 حد ضرر SL: <b>{fmt(sl)}</b> ({sl_net:+,.0f} ت)"
+                f"🟢 <b>سیگنال خرید [{signal}]</b>\n"
+                f"💰 {fmt(price)} ت ({price_src}) | {rsi_txt}\n"
+                f"🧱 کف: {floor_txt} | سقف: {ceil_txt} ({src_txt})\n"
+                f"⚖️ سر‌به‌سر: {fmt(be)} | 🎯 TP1: {fmt(tp1)} ({p1_net:+,.0f}) | 🛑 SL: {fmt(sl)} ({sl_net:+,.0f})",
+                reply_markup=buttons,
             )
-            state["position"] = {"entry": price, "tp1_alerted": False}
 
     price_history.append(float(price))
     state["price_history"] = price_history[-60:]
