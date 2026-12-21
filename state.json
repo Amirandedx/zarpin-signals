@@ -1,8 +1,9 @@
 {
   "position": null,
-  "last_price": 25008100.0,
+  "last_price": 24982700.0,
   "price_history": [
-    25008100.0
+    25008100.0,
+    24982700.0
   ],
   "tg_offset": 973437661,
   "pending_action": null
